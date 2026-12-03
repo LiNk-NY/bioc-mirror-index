@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+#
+# mirror-add-binaries: copy the container binaries of a finished
+# r-container-binaries-local-builder cycle into the mirror, next to the
+# sources, and rewrite that folder's PACKAGES index.
+#
+#   bin/mirror-add-binaries [--dry-run] CYCLE_DIR
+#
+# The binaries go where bioconductor.org serves them (and where the
+# builder's bioc-upload puts them in the bucket):
+#
+#   MIRROR/packages/<bioc_version>/container-binaries/<container_name>/src/contrib/
+#
+# with <bioc_version> and <container_name> read from the cycle directory.
+#
+# Tarballs are added, never removed, as mirror-sync does with sources. The
+# index is written over the whole folder with latestOnly = TRUE, so
+# binaries from earlier cycles stay listed unless this cycle built a newer
+# version, and an --only cycle adds to the index instead of replacing it.
+#
+# Settings (environment variables):
+#   MIRROR  site root that bin/mirror-sync writes to (default ~/bioc-mirror)
+#   DOCKER  container CLI (default docker)
+#
+# PACKAGES is written with R inside the cycle's image. If that image is gone,
+# the host's Rscript is used instead.
+#
+# Each run appends a line to MIRROR/.mirror-add-binaries/history.tsv:
+# time, cycle directory, Bioconductor version, container name, number of
+# tarballs copied and number of packages in the new index.
+set -euo pipefail
+
+MIRROR=${MIRROR:-$HOME/bioc-mirror}
+DOCKER=${DOCKER:-docker}
+
+usage() { sed -n '3,/^set /{/^set /d;s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}"; }
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >&2; }
+die() { echo "mirror-add-binaries: $*" >&2; exit 1; }
+# shellcheck disable=SC2086
+dk() { ${DOCKER} "$@"; }
+
+dry_run=0
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --dry-run) dry_run=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) usage >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[[ $# -eq 1 ]] || { usage >&2; exit 2; }
+
+command -v rsync > /dev/null || die "needs rsync on PATH"
+[[ -d $MIRROR/packages ]] || die "MIRROR=$MIRROR has no packages/ directory (run mirror-sync first)"
+MIRROR=$(cd "$MIRROR" && pwd)
+
+# 1. The cycle: finished, indexed and not running.
+[[ -f $1/cycle.env ]] || die "not a cycle directory: $1"
+cycle=$(cd "$1" && pwd)
+tarballs=$cycle/data/tarballs
+[[ -f $cycle/cycle_complete_time ]] ||
+  die "the cycle is not indexed yet; finish it or run 'bioc-build index' first"
+exec 8> "$cycle/.lock"
+flock -n 8 || die "the cycle's driver is running; wait for it or run 'bioc-build stop' first"
+
+IMAGE_ID='' MIRROR_DIR=''
+# shellcheck source=/dev/null
+source "$cycle/cycle.env"
+version=$(cat "$cycle/bioc_version" 2> /dev/null || true)
+image=$(cat "$cycle/container_name" 2> /dev/null || true)
+[[ $version =~ ^[0-9]+\.[0-9]+$ ]] || die "bad or missing bioc_version in $cycle: '$version'"
+[[ $image =~ ^[A-Za-z0-9._-]+$ ]] || die "bad or missing container_name in $cycle: '$image'"
+
+shopt -s nullglob
+files=("$tarballs"/*.tar.gz)
+shopt -u nullglob
+(( ${#files[@]} > 0 )) || die "no tarballs in $tarballs"
+
+[[ -d $MIRROR/packages/$version ]] ||
+  die "the mirror has no packages/$version; binaries go next to their sources"
+if [[ -z $MIRROR_DIR ]]; then
+  log "warning: the cycle took its sources from bioconductor.org, not from a mirror"
+elif [[ $(cd "$MIRROR_DIR" 2> /dev/null && pwd) != "$MIRROR" ]]; then
+  log "warning: the cycle was built from the mirror at $MIRROR_DIR, not $MIRROR"
+fi
+
+dest=$MIRROR/packages/$version/container-binaries/$image/src/contrib
+echo "cycle:  $cycle"
+echo "image:  $image (Bioconductor $version)"
+echo "copy:   ${#files[@]} tarballs"
+echo "to:     $dest"
+if (( dry_run )); then
+  echo "dry run: nothing copied or indexed"
+  exit 0
+fi
+
+# 2. One writer per mirror at a time.
+state=$MIRROR/.mirror-add-binaries
+mkdir -p "$state"
+exec 9> "$state/lock"
+flock -n 9 || die "another mirror-add-binaries is running on $MIRROR"
+
+# 3. Copy. The builds ran as root in the container; the copies belong to
+#    the caller and are world-readable, so the mirror can be served as is.
+mkdir -p "$dest"
+rsync -rt --chmod=D755,F644 --include='*.tar.gz' --exclude='*' "$tarballs/" "$dest/"
+
+# 4. Index the whole folder: the binaries copied now and the ones already there.
+index='tools::write_PACKAGES(".", addFiles = TRUE, latestOnly = TRUE)'
+if [[ -n $IMAGE_ID ]] && dk image inspect "$IMAGE_ID" > /dev/null 2>&1; then
+  log "writing PACKAGES with R in the cycle's image"
+  dk run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$dest:/repo" -w /repo "$IMAGE_ID" Rscript -e "$index" ||
+    die "indexing failed in the image; the tarballs are copied, so rerun to retry"
+elif command -v Rscript > /dev/null; then
+  log "the cycle's image is gone; writing PACKAGES with the host's Rscript"
+  (cd "$dest" && Rscript -e "$index") ||
+    die "indexing failed; the tarballs are copied, so rerun to retry"
+else
+  die "neither the cycle's image nor Rscript is available to write PACKAGES"
+fi
+n=$(grep -c '^Package:' "$dest/PACKAGES" || true)
+
+# 5. Record the run.
+printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$cycle" \
+  "$version" "$image" "${#files[@]}" "$n" >> "$state/history.tsv"
+echo "Indexed $n packages in $dest"

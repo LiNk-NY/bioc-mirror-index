@@ -12,6 +12,9 @@ them.
   database.
 - `bin/bioc-index` bundles a build into a tarball and installs that bundle
   on another machine.
+- `bin/mirror-add-binaries` copies a container-binary build cycle into the
+  mirror, next to the sources; see
+  [Using the mirror for container binary builds](#using-the-mirror-for-container-binary-builds).
 
 The scripts started as the gist
 [bc994fbd18f2f099157319995c36c9c5](https://gist.github.com/LiNk-NY/bc994fbd18f2f099157319995c36c9c5)
@@ -207,16 +210,40 @@ mirror-sync (rclone)  ->  ~/bioc-mirror/packages/<v>/bioc/src/contrib
                          index-build              bioc-build --mirror
                                |                       |
                     ~/bioc-index-builds/     <cycle>/data/tarballs
-                                                       |  link or copy
+                                                       |  mirror-add-binaries
                                                        v
                  ~/bioc-mirror/packages/<v>/container-binaries/<image>/src/contrib
 ```
 
-The last step is manual for now. `<cycle>/data/tarballs` is a
-`src/contrib` folder, so linking or copying it to
-`packages/<v>/container-binaries/<image>/src/contrib` puts the binaries
-where bioconductor.org serves them, next to the sources they were built
-from.
+`bin/mirror-add-binaries` does the last step once a cycle is finished and
+indexed:
+
+```sh
+bin/mirror-add-binaries --dry-run ~/bioc-builds/<cycle>   # show what it would copy
+bin/mirror-add-binaries ~/bioc-builds/<cycle>
+```
+
+- It reads `<v>` and `<image>` from the cycle's `bioc_version` and
+  `container_name`, the same files the builder's `bioc-upload` uses for
+  the bucket path. The mirror must already have `packages/<v>`.
+- It copies the cycle's tarballs with rsync and never deletes any. The
+  copies belong to you, not root, and are world-readable.
+- It rewrites `PACKAGES` over the whole folder with
+  `tools::write_PACKAGES(latestOnly = TRUE)`, using R in the cycle's image
+  (or the host's `Rscript` if the image is gone). Binaries from earlier
+  cycles stay listed unless this cycle built a newer version, so an
+  `--only` cycle adds to the index rather than replacing it.
+- It refuses a cycle that isn't indexed or whose driver is running, and
+  appends each run to `$MIRROR/.mirror-add-binaries/history.tsv`.
+- `MIRROR` (default `~/bioc-mirror`) and `DOCKER` (default `docker`) are
+  the settings.
+
+R in the same image can then install from the mirror:
+
+```r
+install.packages("S4Vectors", repos =
+  "file:///home/USER/bioc-mirror/packages/3.24/container-binaries/bioconductor_docker")
+```
 
 The builder's cycle library (`<cycle>/data/library/`) holds every built
 package for the image's R. That makes it a ready-made library for
