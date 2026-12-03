@@ -79,10 +79,13 @@ Snap confinement blocks `/tmp` and dot-directories.
 | `REPOS` | `bioc data-annotation data-experiment workflows books` | Repositories to carry |
 | `INCLUDE` / `EXCLUDE` | (none) | Extended regexes on manifest paths; `INCLUDE='/src/contrib/'` copies source packages only |
 | `BASE` | `https://bioconductor.org` | Site to mirror |
+| `EXTRA_VERSIONS` | (none) | Other versions to carry as well, space-separated, e.g. `3.23` for images still on an older release |
 | `RCLONE_*` | | Passed to rclone, e.g. `RCLONE_TRANSFERS=16` |
 
 `mirror-sync` reads the current release and devel versions from
-bioconductor.org on every run. It copies new and changed files and never
+bioconductor.org on every run, and adds any in `EXTRA_VERSIONS`. An old
+release no longer changes, so one run with `EXTRA_VERSIONS` is enough;
+later runs without it leave its files in place. It copies new and changed files and never
 deletes anything. That has two consequences:
 
 - When a package gets a new version, the old tarball stays in

@@ -17,6 +17,10 @@
 #   EXCLUDE  extended regex; skip paths that match (default: nothing)
 #            e.g. INCLUDE='/src/contrib/' for source packages only
 #   BASE     site to mirror (default https://bioconductor.org)
+#   EXTRA_VERSIONS
+#            other Bioconductor versions to carry as well, space-separated
+#            (default: none), e.g. EXTRA_VERSIONS=3.23 for images still on
+#            an older release. Each needs a manifest on $BASE
 #   Any RCLONE_* variable is passed through, e.g. RCLONE_TRANSFERS=16.
 #
 # For the source-package mirror that bin/index-build and the binary builder
@@ -42,6 +46,7 @@ DEST=${DEST:?set DEST to the directory you serve as the site root}
 REPOS=${REPOS:-bioc data-annotation data-experiment workflows books}
 INCLUDE=${INCLUDE:-}
 EXCLUDE=${EXCLUDE:-}
+EXTRA_VERSIONS=${EXTRA_VERSIONS:-}
 
 die() { echo "mirror-sync: $*" >&2; exit 1; }
 
@@ -81,10 +86,16 @@ release=$(jq -r '.versions.release // empty' "$work/index.json")
 devel=$(jq -r '.versions.devel // empty' "$work/index.json")
 [[ $release =~ ^[0-9]+\.[0-9]+$ && $devel =~ ^[0-9]+\.[0-9]+$ ]] || die "index.json has no usable versions"
 echo "release $release, devel $devel"
+versions="$release $devel"
+for v in $EXTRA_VERSIONS; do
+  [[ $v =~ ^[0-9]+\.[0-9]+$ ]] || die "EXTRA_VERSIONS has an invalid version: $v"
+  [[ " $versions " == *" $v "* ]] || versions+=" $v"
+done
+[[ -z $EXTRA_VERSIONS ]] || echo "carrying $versions"
 
 # 2. Every file in the carried manifests, filtered. pipefail makes a failed
 #    manifest download stop the run instead of shortening the list.
-for v in $release $devel; do
+for v in $versions; do
   for repo in $REPOS; do
     curl -fsS --retry 3 "$BASE/api/v1/manifest/$v/$repo.tsv.gz" | gunzip | cut -f1 ||
       die "could not fetch manifest $v/$repo"
@@ -125,6 +136,7 @@ cp "$work/files.txt" "$state/files.txt"
   echo "time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "release=$release"
   echo "devel=$devel"
+  echo "extra_versions=$EXTRA_VERSIONS"
   echo "repos=$REPOS"
   echo "include=$INCLUDE"
   echo "exclude=$EXCLUDE"
