@@ -195,6 +195,26 @@ bin/bioc-build start --mirror ~/bioc-mirror ghcr.io/bioconductor/bioconductor_do
 - Each cycle keeps a copy of `.mirror-sync/last-sync`, as a record of
   which mirror state it built from.
 
+The mirror is the only source tree; the index and the binaries are both
+built from it:
+
+```
+mirror-sync (rclone)  ->  ~/bioc-mirror/packages/<v>/bioc/src/contrib
+                               |                       |
+                         index-build              bioc-build --mirror
+                               |                       |
+                    ~/bioc-index-builds/     <cycle>/data/tarballs
+                                                       |  link or copy
+                                                       v
+                 ~/bioc-mirror/packages/<v>/container-binaries/<image>/src/contrib
+```
+
+The last step is manual for now. `<cycle>/data/tarballs` is a
+`src/contrib` folder, so linking or copying it to
+`packages/<v>/container-binaries/<image>/src/contrib` puts the binaries
+where bioconductor.org serves them, next to the sources they were built
+from.
+
 The builder's cycle library (`<cycle>/data/library/`) holds every built
 package for the image's R. That makes it a ready-made library for
 `index-build ... -- --resolve`, when the build runs in the same image.
