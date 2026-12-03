@@ -120,14 +120,60 @@ failures are in `summary.jsonl`.
 ssh supermicro
 git clone https://github.com/LiNk-NY/bioc-mirror-index ~/bioc-mirror-index && cd ~/bioc-mirror-index
 mkdir -p ~/bioc-mirror ~/bioc-mirror-logs
-DEST=~/bioc-mirror REPOS=bioc INCLUDE='/src/contrib/' bin/mirror-sync
-JOBS=32 nice -n 19 bin/index-build devel
+DEST=~/bioc-mirror REPOS=bioc INCLUDE='/src/contrib/' RCLONE_TRANSFERS=16 bin/mirror-sync
+export PATH=~/.local/bin:$PATH
+JOBS=48 nice -n 19 bin/index-build devel
+JOBS=48 nice -n 19 bin/index-build release
 ```
 
 `index-build` doesn't set a priority itself. On a shared server, run it
-under `nice`, as above. To keep things up to date, see
-[`etc/crontab.example`](etc/crontab.example): it refreshes the mirror
-nightly and rebuilds the indexes weekly.
+under `nice`, as above.
+
+As a guide to time and space: on a 96-core server, the first sync of
+release and devel took about two minutes (9.6 GB). Each index build took
+about a minute with 48 jobs.
+
+### Tools
+
+- **uv and scip-r:** uv's installer puts both in `~/.local/bin`:
+  ```sh
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh
+  ~/.local/bin/uv tool install "scip-r[export] @ git+https://github.com/seandavi/scip-r"
+  ```
+- **duckdb:** the snap duckdb fails with
+  `cannot perform operation: mount --rbind /home ...` when your home
+  directory isn't under `/home`, as on supermicro. Use the CLI binary
+  from the [DuckDB releases](https://github.com/duckdb/duckdb/releases)
+  (`duckdb-cli-linux-amd64.tar.gz`), installed as `~/.local/bin/duckdb`.
+  Keep `~/.local/bin` ahead of `/snap/bin` on PATH, or set `DUCKDB`.
+
+### Scheduling with cron
+
+[`etc/crontab.example`](etc/crontab.example) syncs the mirror nightly and
+rebuilds both indexes every Sunday at low priority. To install it:
+
+1. Print your home directory with `echo $HOME`. Cron doesn't expand `~`,
+   so the crontab needs full paths.
+2. Run `mkdir -p ~/bioc-mirror-logs`.
+3. Look at your current crontab with `crontab -l`.
+   - If you have none, install the example with
+     `sed "s#/home/USER#$HOME#g" etc/crontab.example | crontab -`.
+   - If you already have one, run `crontab -e` and paste in the example's
+     lines, with `/home/USER` replaced. Piping into `crontab -` would
+     replace your existing crontab.
+4. Check the result with `crontab -l`.
+5. After the first night, look at `~/bioc-mirror-logs/mirror-sync.log`.
+   A successful run ends with `done`, and `~/bioc-mirror/.mirror-sync/last-sync`
+   has the run's time.
+
+The index builds write to `~/bioc-mirror-logs/index-build.log`, and each
+new build replaces `~/bioc-index-builds/biocXYZ/latest`. To bring the new
+indexes to another machine, run `bin/bioc-index bundle VERSION` and then
+`bioc-index install` (see [Quick start](#quick-start)).
+
+If you build binaries with `--mirror`, don't let the nightly sync run
+during a cycle if you want the cycle to use a single mirror state. See
+[Using the mirror for container binary builds](#using-the-mirror-for-container-binary-builds).
 
 ## Using the mirror for container binary builds
 

@@ -1,19 +1,24 @@
-# Example crontab for the build server (crontab -e). Cron starts with a bare
-# PATH, so add where uv puts scip-r (~/.local/bin) and the duckdb CLI.
-# Change the paths and times to suit; times are the server's local time.
-# Create the log directory once: mkdir -p ~/bioc-mirror-logs
+# Example crontab for the build server. Install it with `crontab -e` (see
+# "Scheduling with cron" in README.md).
+#
+# - Replace /home/USER with your home directory (`echo $HOME`); cron does not
+#   expand ~. On some servers home is not under /home.
+# - Cron starts with a bare PATH. Put ~/.local/bin first: it holds scip-r
+#   (from uv) and, where the snap duckdb doesn't work, the duckdb binary.
+# - Create the log directory once: mkdir -p ~/bioc-mirror-logs
+# - Times are the server's local time.
 
 SHELL=/bin/bash
 PATH=/home/USER/.local/bin:/usr/local/bin:/usr/bin:/bin
 MIRROR=/home/USER/bioc-mirror
-INDEX_ROOT=/home/USER/bioc-index-builds
 REPO=/home/USER/bioc-mirror-index
 LOGS=/home/USER/bioc-mirror-logs
 
 # Nightly: refresh the bioc source packages of release and devel.
-17 3 * * *  DEST=$MIRROR REPOS=bioc INCLUDE='/src/contrib/' $REPO/bin/mirror-sync >> $LOGS/mirror-sync.log 2>&1
+17 3 * * *  DEST=$MIRROR REPOS=bioc INCLUDE=/src/contrib/ RCLONE_TRANSFERS=16 $REPO/bin/mirror-sync >> $LOGS/mirror-sync.log 2>&1
 
-# Weekly (Sunday): rebuild the devel and release indexes from the mirror.
-# Exit status 1 means some packages failed to index; the build is kept.
-47 4 * * 0  JOBS=32 $REPO/bin/index-build devel   >> $LOGS/index-build.log 2>&1
-47 6 * * 0  JOBS=32 $REPO/bin/index-build release >> $LOGS/index-build.log 2>&1
+# Weekly (Sunday): rebuild the devel and release indexes at low priority.
+# Each takes a few minutes with 48 jobs. Exit status 1 means some packages
+# failed to index; the build is still kept (see its summary.jsonl).
+47 4 * * 0  JOBS=48 nice -n 19 $REPO/bin/index-build devel   >> $LOGS/index-build.log 2>&1
+47 5 * * 0  JOBS=48 nice -n 19 $REPO/bin/index-build release >> $LOGS/index-build.log 2>&1
