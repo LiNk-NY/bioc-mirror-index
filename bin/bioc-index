@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Bundle a Bioconductor SCIP index (Parquet files + DuckDB) on the VM, and
+# install it locally with DuckDB views repointed to the extracted location.
+#
+#   On the VM:     ./bioc-index.sh bundle VERSION [SRC_DIR] [OUT_DIR]
+#   Locally:       ./bioc-index.sh install BUNDLE.tar.gz [DEST_DIR]
+#
+# VERSION  Bioconductor version, e.g. 3.24 (devel) or 3.23 (release)
+# SRC_DIR  defaults to /home/exouser/bioconductor_repositories/packages/VERSION/bioc/out
+# OUT_DIR  defaults to the current directory
+# DEST_DIR defaults to ~/bioc-index/<bundle name>
+#
+# The bundle is named biocXYZ-index-YYYYMMDD.tar.gz and the installed
+# database biocXYZ.duckdb, where XYZ is VERSION without the dot (3.24 -> 324).
+set -euo pipefail
+
+SRC_ROOT=/home/exouser/bioconductor_repositories/packages
+
+die() { echo "error: $*" >&2; exit 1; }
+
+# 3.24 -> bioc324
+version_tag() {
+    [[ $1 =~ ^[0-9]+\.[0-9]+$ ]] || die "invalid Bioconductor version '$1' (expected e.g. 3.24)"
+    echo "bioc${1/./}"
+}
+
+bundle() {
+    local version=${1:-}
+    [ -n "$version" ] || die "usage: $0 bundle VERSION [SRC_DIR] [OUT_DIR]"
+    local tag src out
+    tag=$(version_tag "$version")
+    src=${2:-$SRC_ROOT/$version/bioc/out}
+    out=${3:-$PWD}
+    [ -d "$src/parquet" ] || die "no parquet/ directory in $src"
+    mkdir -p "$out"
+    local name="$tag-index-$(date +%Y%m%d)"
+    local tarball="$out/$name.tar.gz"
+
+    # The database's views hold absolute VM paths and are rebuilt on install,
+    # so it is included only for reference.
+    local members=(parquet)
+    if [ -f "$src/$tag.duckdb" ]; then
+        members+=("$tag.duckdb")
+    else
+        echo "warning: $src/$tag.duckdb not found; bundling Parquet files only" >&2
+    fi
+
+    echo "Bundling Bioconductor $version (${members[*]}) from $src ..."
+    tar -czf "$tarball" -C "$src" --transform "s,^,$name/," "${members[@]}"
+    (cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+
+    local npkg
+    npkg=$(find "$src/parquet/symbols" -maxdepth 1 -type d -name 'index_package=*' 2>/dev/null | wc -l)
+    echo "Created $tarball ($(du -h "$tarball" | cut -f1), $npkg packages)"
+    echo "Checksum: $tarball.sha256"
+    echo "Copy both files to your machine, then run: ./bioc-index.sh install $(basename "$tarball")"
+}
+
+install_bundle() {
+    local tarball=${1:-} dest=${2:-}
+    [ -n "$tarball" ] && [ -f "$tarball" ] || die "usage: $0 install BUNDLE.tar.gz [DEST_DIR]"
+    command -v duckdb >/dev/null || die "duckdb CLI not found (needed to rebuild the views)"
+
+    if [ -f "$tarball.sha256" ]; then
+        (cd "$(dirname "$tarball")" && sha256sum -c "$(basename "$tarball").sha256") \
+            || die "checksum mismatch"
+    fi
+
+    local name tag
+    name=$(tar -tzf "$tarball" | awk -F/ 'NR == 1 { print $1 }')
+    [[ $name =~ ^(bioc[0-9]+)-index- ]] || die "unexpected bundle layout '$name' (expected biocXYZ-index-YYYYMMDD/)"
+    tag=${BASH_REMATCH[1]}
+
+    dest=${dest:-$HOME/bioc-index/$name}
+    [ -e "$dest" ] && die "$dest already exists; remove it or pick another DEST_DIR"
+    mkdir -p "$dest"
+    tar -xzf "$tarball" -C "$dest" --strip-components=1
+    dest=$(cd "$dest" && pwd)
+
+    # Replace the VM's database: its views point at absolute VM paths.
+    local db="$dest/$tag.duckdb"
+    rm -f "$db" "$db.wal"
+    local sql="" view
+    for dir in "$dest"/parquet/*/; do
+        view=$(basename "$dir")
+        sql+="CREATE VIEW \"$view\" AS SELECT * FROM read_parquet('$dest/parquet/$view/**/*.parquet', hive_partitioning = true);"$'\n'
+    done
+    [ -n "$sql" ] || die "no tables found under $dest/parquet"
+    duckdb "$db" -c "$sql"
+
+    echo "Installed to $dest"
+    duckdb -readonly "$db" -c "SELECT count(DISTINCT index_package) AS packages, count(*) AS symbols FROM symbols;"
+    echo "Database: $db"
+}
+
+case "${1:-}" in
+    bundle)  shift; bundle "$@" ;;
+    install) shift; install_bundle "$@" ;;
+    *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
