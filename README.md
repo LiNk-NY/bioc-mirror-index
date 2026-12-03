@@ -118,7 +118,7 @@ failures are in `summary.jsonl`.
 
 ```sh
 ssh supermicro
-git clone <this repo> ~/bioc-mirror-index && cd ~/bioc-mirror-index
+git clone https://github.com/LiNk-NY/bioc-mirror-index ~/bioc-mirror-index && cd ~/bioc-mirror-index
 mkdir -p ~/bioc-mirror ~/bioc-mirror-logs
 DEST=~/bioc-mirror REPOS=bioc INCLUDE='/src/contrib/' bin/mirror-sync
 JOBS=32 nice -n 19 bin/index-build devel
@@ -159,3 +159,7 @@ wired up yet. The plan is:
 The builder's cycle library (`<cycle>/data/library/`) holds every built
 package for the image's R. That makes it a ready-made library for
 `index-build ... -- --resolve`, when the build runs in the same image.
+
+## License
+
+MIT; see [LICENSE](LICENSE).
