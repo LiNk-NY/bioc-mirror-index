@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+#
+# index-build: index the current source tarballs of one Bioconductor version
+# in the mirror with scip-r, and make a DuckDB database of views over the
+# result.
+#
+#   bin/index-build VERSION [-- SCIP_R_BATCH_ARGS...]
+#
+# VERSION  3.24, 3.23, ... or release / devel (read from the mirror's symlinks)
+#
+# Settings (environment variables):
+#   MIRROR      site root that bin/mirror-sync writes to (default ~/bioc-mirror)
+#   INDEX_ROOT  where builds go (default ~/bioc-index-builds)
+#   JOBS        scip-r workers (default: number of CPUs minus 2)
+#   KEEP        builds to keep per version, newest first (default 3)
+#   SCIP_R      scip-r command (default scip-r)
+#   DUCKDB      duckdb command (default duckdb)
+#
+# Arguments after `--` go to `scip-r batch`, for example
+#   bin/index-build devel -- --resolve --rscript /path/to/Rscript
+#
+# Output: INDEX_ROOT/biocXYZ/YYYYMMDD-HHMMSS/ with one directory per package,
+# summary.jsonl, parquet/, biocXYZ.duckdb, sources.txt (the tarballs indexed)
+# and mirror-sync.txt (the mirror's last-sync record). INDEX_ROOT/biocXYZ/latest
+# points at the newest build that produced Parquet files.
+#
+# Only the tarballs listed in the mirror's PACKAGES file are indexed.
+# mirror-sync never deletes, so src/contrib also holds superseded versions;
+# indexing those would count a package twice.
+#
+# Exit status: 0 all packages indexed; 1 some failed (the build is still
+# kept and linked as latest, see summary.jsonl); anything else, no index.
+set -euo pipefail
+
+MIRROR=${MIRROR:-$HOME/bioc-mirror}
+INDEX_ROOT=${INDEX_ROOT:-$HOME/bioc-index-builds}
+JOBS=${JOBS:-$(( $(nproc) > 3 ? $(nproc) - 2 : 1 ))}
+KEEP=${KEEP:-3}
+SCIP_R=${SCIP_R:-scip-r}
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+die() { echo "index-build: $*" >&2; exit 2; }
+
+version=${1:-}
+[[ -n $version ]] || die "usage: $0 VERSION [-- SCIP_R_BATCH_ARGS...]"
+shift
+if [[ ${1:-} == -- ]]; then shift; fi
+
+if [[ $version == release || $version == devel ]]; then
+  link=$MIRROR/packages/$version
+  [[ -L $link ]] || die "$link is not a symlink; give a version number or run mirror-sync"
+  version=$(readlink "$link")
+fi
+[[ $version =~ ^[0-9]+\.[0-9]+$ ]] || die "invalid Bioconductor version '$version' (expected e.g. 3.24)"
+tag=bioc${version/./}
+
+command -v "$SCIP_R" > /dev/null || die "scip-r not found (uv tool install \"scip-r[export] @ git+https://github.com/seandavi/scip-r\")"
+contrib=$MIRROR/packages/$version/bioc/src/contrib
+[[ -f $contrib/PACKAGES ]] || die "no PACKAGES in $contrib (run mirror-sync first)"
+contrib=$(cd "$contrib" && pwd)
+
+mkdir -p "$INDEX_ROOT/$tag"
+exec 9> "$INDEX_ROOT/$tag/.lock"
+flock -n 9 || die "another index-build for $version is running"
+
+out=$INDEX_ROOT/$tag/$(date +%Y%m%d-%H%M%S)
+mkdir "$out"
+
+# The current tarballs: Package_Version.tar.gz for every PACKAGES record.
+awk -v dir="$contrib" '
+  /^Package:/ { p = $2 }
+  /^Version:/ { v = $2 }
+  /^$/        { if (p != "") print dir "/" p "_" v ".tar.gz"; p = v = "" }
+  END         { if (p != "") print dir "/" p "_" v ".tar.gz" }
+' "$contrib/PACKAGES" > "$out/sources.all"
+: > "$out/sources.txt"
+missing=0
+while IFS= read -r f; do
+  if [[ -f $f ]]; then echo "$f" >> "$out/sources.txt"
+  else echo "warning: listed in PACKAGES but not in the mirror: $(basename "$f")" >&2; missing=$((missing + 1))
+  fi
+done < "$out/sources.all"
+rm "$out/sources.all"
+n=$(wc -l < "$out/sources.txt")
+(( n > 0 )) || die "no tarballs to index in $contrib"
+[[ -f $MIRROR/.mirror-sync/last-sync ]] && cp "$MIRROR/.mirror-sync/last-sync" "$out/mirror-sync.txt"
+
+echo "Indexing $n packages of Bioconductor $version ($missing missing) into $out with $JOBS jobs"
+status=0
+"$SCIP_R" batch --manifest "$out/sources.txt" -o "$out" --jobs "$JOBS" \
+  --export parquet --hive "$@" || status=$?
+[[ -d $out/parquet/symbols ]] || die "scip-r produced no Parquet tables (exit $status); see $out"
+(( status == 0 )) || echo "warning: scip-r exited $status; failures are in $out/summary.jsonl" >&2
+
+DUCKDB=${DUCKDB:-duckdb} "$here/make-duckdb" "$out" "$out/$tag.duckdb"
+ln -sfn "$(basename "$out")" "$INDEX_ROOT/$tag/latest"
+echo "Latest: $INDEX_ROOT/$tag/latest -> $(basename "$out")"
+
+# Keep the newest KEEP builds.
+find "$INDEX_ROOT/$tag" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*-[0-9]*' | sort -r |
+  tail -n +"$((KEEP + 1))" | while IFS= read -r old; do
+    echo "Removing old build $old"
+    rm -rf -- "$old"
+  done
+
+(( status == 0 )) || exit 1

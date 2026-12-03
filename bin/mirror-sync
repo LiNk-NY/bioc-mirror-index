@@ -4,9 +4,9 @@
 # repositories from bioconductor.org with rclone. Documentation:
 # https://seandavi.github.io/bioc-infrastructure/mirror-how-to.html
 #
-#   DEST=/srv/bioc ./mirror-sync.sh
+#   DEST=/srv/bioc bin/mirror-sync
 #
-# Needs: bash, curl, gunzip, jq, rclone. Works on Linux and macOS
+# Needs: bash, curl, gunzip, jq, rclone (and flock, if present, for the lock). Works on Linux and macOS
 # (macOS: `brew install jq rclone`).
 #
 # Settings (environment variables):
@@ -19,10 +19,17 @@
 #   BASE     site to mirror (default https://bioconductor.org)
 #   Any RCLONE_* variable is passed through, e.g. RCLONE_TRANSFERS=16.
 #
+# For the source-package mirror that bin/index-build and the binary builder
+# read, carry only bioc source packages:
+#   DEST=~/bioc-mirror REPOS=bioc INCLUDE='/src/contrib/' bin/mirror-sync
+#
 # What it does: reads the current versions from the manifest index, lists every
 # file in those versions' manifests, filters the list, `rclone copy`s it
 # (new and changed files only, judged by size and modification time), then
-# recreates the release/devel symlinks.
+# recreates the release/devel symlinks. After a successful run it writes
+# $DEST/.mirror-sync/last-sync (time, versions, repos) and the file list it
+# copied, so other jobs can see when and what was last synced. A second run
+# started while one is going exits at once (lock: $DEST/.mirror-sync/lock).
 #
 # It never deletes. At a release roll, remove the old version yourself:
 #   rm -rf "$DEST/packages/<old version>"
@@ -38,10 +45,33 @@ EXCLUDE=${EXCLUDE:-}
 
 die() { echo "mirror-sync: $*" >&2; exit 1; }
 
+# Resolve . and .. in a relative path without touching the filesystem
+# (portable, unlike realpath -m). Keeps leading ".." if it climbs above the start.
+normpath() {
+  local part n out=()
+  local IFS=/
+  for part in $1; do
+    n=${#out[@]}
+    case $part in
+      ''|.) ;;
+      ..) if (( n )) && [[ ${out[n-1]} != .. ]]; then unset "out[n-1]"; else out+=(..); fi ;;
+      *) out+=("$part") ;;
+    esac
+  done
+  echo "${out[*]}"
+}
+
 for tool in curl gunzip jq rclone; do
   command -v "$tool" > /dev/null || die "needs $tool on PATH"
 done
 [[ -d $DEST ]] || die "DEST=$DEST is not a directory"
+
+state=$DEST/.mirror-sync
+mkdir -p "$state"
+if command -v flock > /dev/null; then   # util-linux; not on macOS
+  exec 9> "$state/lock"
+  flock -n 9 || die "another mirror-sync is running on $DEST"
+fi
 
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
@@ -79,8 +109,25 @@ jq -r --arg r "$release" --arg d "$devel" '.symlinks | to_entries[]
              or (.key | startswith("packages/\($r)/") or startswith("packages/\($d)/")))
     | "\(.key)\t\(.value)"' "$work/index.json" |
   while IFS=$'\t' read -r link target; do
-    [[ $target =~ ^[A-Za-z0-9._-]+$ && $target != .* && $link != */../* ]] || die "unsafe symlink in index.json: $link -> $target"
     [[ -d $DEST/$(dirname "$link") ]] || continue   # a repo you don't carry
+    # A target is a sibling name (release -> 3.24) or a relative path that
+    # stays inside packages/ (3.25/data/annotation/src/contrib -> ../../../../3.24/...).
+    [[ $link =~ ^packages/[A-Za-z0-9._/-]+$ && $link != */../* && $target =~ ^[A-Za-z0-9._/-]+$ ]] ||
+      die "unsafe symlink in index.json: $link -> $target"
+    [[ $(normpath "$(dirname "$link")/$target") == packages/?* ]] ||
+      die "symlink in index.json leaves packages/: $link -> $target"
     ln -sfn "$target" "$DEST/$link"
   done
+
+# 5. Record the run for other jobs (index builds, binary builds).
+cp "$work/files.txt" "$state/files.txt"
+{
+  echo "time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "release=$release"
+  echo "devel=$devel"
+  echo "repos=$REPOS"
+  echo "include=$INCLUDE"
+  echo "exclude=$EXCLUDE"
+} > "$state/last-sync.tmp"
+mv "$state/last-sync.tmp" "$state/last-sync"
 echo "done"

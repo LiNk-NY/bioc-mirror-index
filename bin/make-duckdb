@@ -1,47 +1,42 @@
-#!/usr/bin/env bash            
-set -euo pipefail              
-	       
-# Usage: ./create_duckdb.sh [OUT_DIR] [DB_FILE] 
-OUT_DIR="${1:-out}"
-PARQUET_DIR="${OUT_DIR}/parquet"
-DB_FILE="${2:-${OUT_DIR}/bioc.duckdb}"
+#!/usr/bin/env bash
+#
+# make-duckdb: create a DuckDB database of views over the hive-partitioned
+# Parquet tables that `scip-r batch --export parquet --hive` writes.
+#
+#   bin/make-duckdb OUT_DIR [DB_FILE]
+#
+# OUT_DIR  the scip-r batch output directory (it holds parquet/)
+# DB_FILE  defaults to OUT_DIR/bioc.duckdb
+#
+# One view per table directory under OUT_DIR/parquet/ (metadata, documents,
+# symbols, external_symbols, occurrences, relationships). The views hold
+# absolute paths, so the database works from any directory but not after
+# the Parquet files move; `bin/bioc-index install` rebuilds them.
+#
+# Needs: the duckdb CLI on PATH (or set DUCKDB).
+set -euo pipefail
 
-if [ ! -d "$PARQUET_DIR" ]; then
-echo "Error: Directory '$PARQUET_DIR' not found." >&2
-echo "Make sure scip-r batch was run with '--export parquet --hive'." >&2
-exit 1
-fi        
-      
-# Use absolute path so DuckDB views work from any working directory
-ABS_PARQUET_DIR="$(realpath "$PARQUET_DIR")"
+DUCKDB=${DUCKDB:-duckdb}
 
-echo "Creating DuckDB database at: $DB_FILE"
-echo "Reading Parquet files from:  $ABS_PARQUET_DIR"
-echo "----------------------------------------"     
-						
-TABLES=("occurrences" "symbols" "external_symbols" "documents" "relationships" "metadata")
-SQL=""
-  
-for TABLE in "${TABLES[@]}"; do
-TABLE_PATH="${ABS_PARQUET_DIR}/${TABLE}"
-# Verify the table directory exists and contains at least one .parquet file
-if [ -d "$TABLE_PATH" ] && find "$TABLE_PATH" -name "*.parquet" -print -quit | grep -q .; then
-    echo "  [+] Creating view: ${TABLE}"
-    SQL+="CREATE OR REPLACE VIEW ${TABLE} AS SELECT * FROM read_parquet('${TABLE_PATH}/**/*.parquet',      
-    hive_partitioning=true); "
-else                                                                                                     
-    echo "  [-] Skipping: ${TABLE} (no parquet files found)"
-fi
-done                                                             
-  
-if [ -z "$SQL" ]; then
-echo "Error: No parquet files found under '$ABS_PARQUET_DIR'." >&2
-exit 1                                                             
-fi  
+die() { echo "make-duckdb: $*" >&2; exit 1; }
 
-# Create views in DuckDB
-duckdb "$DB_FILE" "$SQL"
+out=${1:-}
+[[ -n $out ]] || die "usage: $0 OUT_DIR [DB_FILE]"
+[[ -d $out/parquet ]] || die "no parquet/ in $out (run scip-r batch with --export parquet --hive)"
+command -v "$DUCKDB" > /dev/null || die "duckdb CLI not found (set DUCKDB)"
+parquet=$(cd "$out/parquet" && pwd)
+db=${2:-$out/bioc.duckdb}
 
-echo "----------------------------------------" 
-echo "Database ready! Views created:" 
-duckdb "$DB_FILE" -c "SHOW TABLES;"
+sql=""
+for dir in "$parquet"/*/; do
+  table=$(basename "$dir")
+  [[ $table =~ ^[a-z_]+$ ]] || continue
+  find "$dir" -name '*.parquet' -print -quit | grep -q . || { echo "  skip $table (no Parquet files)"; continue; }
+  echo "  view $table"
+  sql+="CREATE OR REPLACE VIEW \"$table\" AS SELECT * FROM read_parquet('$dir**/*.parquet', hive_partitioning = true);"$'\n'
+done
+[[ -n $sql ]] || die "no Parquet tables under $parquet"
+
+"$DUCKDB" "$db" -c "$sql"
+echo "Database: $db"
+"$DUCKDB" -readonly "$db" -c "SELECT count(DISTINCT index_package) AS packages, count(*) AS symbols FROM symbols;"

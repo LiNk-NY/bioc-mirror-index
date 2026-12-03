@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
-# Bundle a Bioconductor SCIP index (Parquet files + DuckDB) on the VM, and
-# install it locally with DuckDB views repointed to the extracted location.
+# Bundle a Bioconductor SCIP index (Parquet files + DuckDB) on the build
+# server, and install it elsewhere with DuckDB views repointed to the
+# extracted location.
 #
-#   On the VM:     ./bioc-index.sh bundle VERSION [SRC_DIR] [OUT_DIR]
-#   Locally:       ./bioc-index.sh install BUNDLE.tar.gz [DEST_DIR]
+#   On the server: bin/bioc-index bundle VERSION [SRC_DIR] [OUT_DIR]
+#   Elsewhere:     bioc-index install BUNDLE.tar.gz [DEST_DIR]
 #
 # VERSION  Bioconductor version, e.g. 3.24 (devel) or 3.23 (release)
-# SRC_DIR  defaults to /home/exouser/bioconductor_repositories/packages/VERSION/bioc/out
+# SRC_DIR  defaults to $INDEX_ROOT/biocXYZ/latest (bin/index-build's newest
+#          build; INDEX_ROOT defaults to ~/bioc-index-builds)
 # OUT_DIR  defaults to the current directory
 # DEST_DIR defaults to ~/bioc-index/<bundle name>
 #
-# The bundle is named biocXYZ-index-YYYYMMDD.tar.gz and the installed
+# The bundle is named biocXYZ-index-YYYYMMDD.tar.gz, dated by the build
+# (or today, if SRC_DIR isn't an index-build directory), and the installed
 # database biocXYZ.duckdb, where XYZ is VERSION without the dot (3.24 -> 324).
+# The install step needs only this file, tar, sha256sum and duckdb.
 set -euo pipefail
 
-SRC_ROOT=/home/exouser/bioconductor_repositories/packages
+INDEX_ROOT=${INDEX_ROOT:-$HOME/bioc-index-builds}
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -29,14 +33,18 @@ bundle() {
     [ -n "$version" ] || die "usage: $0 bundle VERSION [SRC_DIR] [OUT_DIR]"
     local tag src out
     tag=$(version_tag "$version")
-    src=${2:-$SRC_ROOT/$version/bioc/out}
+    src=${2:-$INDEX_ROOT/$tag/latest}
     out=${3:-$PWD}
     [ -d "$src/parquet" ] || die "no parquet/ directory in $src"
+    src=$(cd "$src" && pwd -P)
     mkdir -p "$out"
-    local name="$tag-index-$(date +%Y%m%d)"
+    local stamp
+    stamp=$(basename "$src")
+    [[ $stamp =~ ^([0-9]{8})-[0-9]{6}$ ]] && stamp=${BASH_REMATCH[1]} || stamp=$(date +%Y%m%d)
+    local name="$tag-index-$stamp"
     local tarball="$out/$name.tar.gz"
 
-    # The database's views hold absolute VM paths and are rebuilt on install,
+    # The database's views hold absolute server paths and are rebuilt on install,
     # so it is included only for reference.
     local members=(parquet)
     if [ -f "$src/$tag.duckdb" ]; then
@@ -53,7 +61,7 @@ bundle() {
     npkg=$(find "$src/parquet/symbols" -maxdepth 1 -type d -name 'index_package=*' 2>/dev/null | wc -l)
     echo "Created $tarball ($(du -h "$tarball" | cut -f1), $npkg packages)"
     echo "Checksum: $tarball.sha256"
-    echo "Copy both files to your machine, then run: ./bioc-index.sh install $(basename "$tarball")"
+    echo "Copy both files and bin/bioc-index to the target machine, then run: bioc-index install $(basename "$tarball")"
 }
 
 install_bundle() {
@@ -77,7 +85,7 @@ install_bundle() {
     tar -xzf "$tarball" -C "$dest" --strip-components=1
     dest=$(cd "$dest" && pwd)
 
-    # Replace the VM's database: its views point at absolute VM paths.
+    # Replace the server's database: its views point at absolute server paths.
     local db="$dest/$tag.duckdb"
     rm -f "$db" "$db.wal"
     local sql="" view
@@ -96,5 +104,5 @@ install_bundle() {
 case "${1:-}" in
     bundle)  shift; bundle "$@" ;;
     install) shift; install_bundle "$@" ;;
-    *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
