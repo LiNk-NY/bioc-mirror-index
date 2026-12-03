@@ -131,30 +131,23 @@ nightly and rebuilds the indexes weekly.
 
 ## Using the mirror for container binary builds
 
-The goal is for
 [r-container-binaries-local-builder](https://github.com/LiNk-NY/r-container-binaries-local-builder)
-to build its binaries from this mirror's source tarballs instead of
-downloading them from bioconductor.org. Then a binary build and an index
-build of the same mirror state see exactly the same sources. This isn't
-wired up yet. The plan is:
+can take its Bioconductor software sources from this mirror instead of
+bioconductor.org. Then the binaries and the index are built from the same
+tarballs. This is proposed in
+[LiNk-NY/r-container-binaries-local-builder#1](https://github.com/LiNk-NY/r-container-binaries-local-builder/pull/1):
 
-1. **Mount the mirror.** `bioc-build` bind-mounts the version's
-   repository read-only into each build container, for example
-   `-v $MIRROR/packages/<bioc_version>/bioc:/bioc-mirror:ro`.
-2. **Point the install at it.** In `pod/build_pkg.sh`, make
-   `file:///bioc-mirror` the `BioCsoft` repository for
-   `BiocManager::install()` and for the dependency graph in
-   `deps_json.R`. Two caveats:
-   - Passing it as `site_repository` only puts the mirror ahead of
-     bioconductor.org. If bioconductor.org has a newer version than the
-     mirror, R still downloads from bioconductor.org, so `BioCsoft`
-     itself has to be replaced to pin builds to the mirror.
-   - CRAN, annotation and experiment-data packages still come from their
-     usual repositories, unless the mirror carries those repositories
-     too.
-3. **Record the mirror state.** Copy `$MIRROR/.mirror-sync/last-sync` into
-   the cycle directory, so every cycle records which mirror state it
-   built.
+```sh
+bin/bioc-build start --mirror ~/bioc-mirror ghcr.io/bioconductor/bioconductor_docker:devel
+```
+
+- The builder mounts the mirror read-only into every build container and
+  replaces the `BioCsoft` repository with
+  `file:///.../packages/<bioc_version>/bioc`.
+- CRAN, annotation and experiment-data packages still come from their
+  usual repositories.
+- Each cycle keeps a copy of `.mirror-sync/last-sync`, as a record of
+  which mirror state it built from.
 
 The builder's cycle library (`<cycle>/data/library/`) holds every built
 package for the image's R. That makes it a ready-made library for
